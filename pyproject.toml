@@ -1,0 +1,9 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-toolkit"
+version = "0.2.0"
+description = "Read-only MCP-style tool server over stdio JSON-RPC, with schema validation, audit logging and a conformance suite. Stdlib only."
+requires-python = ">=3.10"

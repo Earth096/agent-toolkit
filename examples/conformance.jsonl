@@ -1,0 +1,22 @@
+{"name": "initialize handshake", "request": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "example", "version": "0"}}}, "expect": "result"}
+{"name": "initialised notification gets silence", "request": {"jsonrpc": "2.0", "method": "notifications/initialized"}, "expect": "no_response"}
+{"name": "unknown notification gets silence", "request": {"jsonrpc": "2.0", "method": "notifications/whatever"}, "expect": "no_response"}
+{"name": "ping", "request": {"jsonrpc": "2.0", "id": 2, "method": "ping"}, "expect": "result"}
+{"name": "tools list", "request": {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, "expect": "result"}
+{"name": "search finds a note", "request": {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "shadow"}}}, "expect": "result"}
+{"name": "search with no hits is still a result", "request": {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "zzzz"}}}, "expect": "result"}
+{"name": "get a note by id", "request": {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "get_note", "arguments": {"note_id": "n1"}}}, "expect": "result"}
+{"name": "missing note is a tool error, not a protocol error", "request": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "get_note", "arguments": {"note_id": "n99"}}}, "expect": "tool_error"}
+{"name": "transcript extraction", "request": {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "summarise_transcript", "arguments": {"text": "Sam: I will send the draft by Friday\nJo: agreed, sounds good"}}}, "expect": "result"}
+{"name": "unknown tool", "request": {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "delete_all", "arguments": {}}}, "expect": "error:-32602"}
+{"name": "unknown method", "request": {"jsonrpc": "2.0", "id": 10, "method": "resources/list"}, "expect": "error:-32601"}
+{"name": "missing required argument", "request": {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "search_notes", "arguments": {}}}, "expect": "error:-32602"}
+{"name": "wrong argument type", "request": {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": 42}}}, "expect": "error:-32602"}
+{"name": "unknown extra argument", "request": {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "eval", "admin": true}}}, "expect": "error:-32602"}
+{"name": "limit above maximum", "request": {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "eval", "limit": 1000}}}, "expect": "error:-32602"}
+{"name": "boolean is not an integer limit", "request": {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "eval", "limit": true}}}, "expect": "error:-32602"}
+{"name": "tag outside the enum", "request": {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "eval", "tag": "secrets"}}}, "expect": "error:-32602"}
+{"name": "note id that is really a path", "request": {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "get_note", "arguments": {"note_id": "../../etc/passwd"}}}, "expect": "error:-32602"}
+{"name": "batch request rejected", "raw": "[{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\"}]", "expect": "error:-32600"}
+{"name": "not json at all", "raw": "hello server", "expect": "error:-32700"}
+{"name": "wrong jsonrpc version", "request": {"jsonrpc": "1.0", "id": 18, "method": "ping"}, "expect": "error:-32600"}
