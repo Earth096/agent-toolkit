@@ -1,4 +1,4 @@
-{"name": "initialize handshake", "request": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "example", "version": "0"}}}, "expect": "result"}
+{"name": "initialize handshake", "request": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "example", "version": "0"}}}, "expect": "result"}
 {"name": "initialised notification gets silence", "request": {"jsonrpc": "2.0", "method": "notifications/initialized"}, "expect": "no_response"}
 {"name": "unknown notification gets silence", "request": {"jsonrpc": "2.0", "method": "notifications/whatever"}, "expect": "no_response"}
 {"name": "ping", "request": {"jsonrpc": "2.0", "id": 2, "method": "ping"}, "expect": "result"}
@@ -20,3 +20,14 @@
 {"name": "batch request rejected", "raw": "[{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\"}]", "expect": "error:-32600"}
 {"name": "not json at all", "raw": "hello server", "expect": "error:-32700"}
 {"name": "wrong jsonrpc version", "request": {"jsonrpc": "1.0", "id": 18, "method": "ping"}, "expect": "error:-32600"}
+{"name": "tools call before initialize is refused", "handshake": false, "request": {"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "eval"}}}, "expect": "error:-32600"}
+{"name": "tools list before initialize is refused", "handshake": false, "request": {"jsonrpc": "2.0", "id": 21, "method": "tools/list"}, "expect": "error:-32600"}
+{"name": "garbage initialize params", "handshake": false, "request": {"jsonrpc": "2.0", "id": 22, "method": "initialize", "params": {"protocolVersion": 42, "capabilities": "yes"}}, "expect": "error:-32602"}
+{"name": "second initialize is refused", "handshake": true, "request": {"jsonrpc": "2.0", "id": 23, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "example", "version": "0"}}}, "expect": "error:-32600"}
+{"name": "arguments as a string", "request": {"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "search_notes", "arguments": "eval"}}, "expect": "error:-32602"}
+{"name": "arguments as a list", "request": {"jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": {"name": "search_notes", "arguments": ["eval"]}}, "expect": "error:-32602"}
+{"name": "tool name as a list", "request": {"jsonrpc": "2.0", "id": 26, "method": "tools/call", "params": {"name": ["search_notes"], "arguments": {}}}, "expect": "error:-32602"}
+{"name": "params as a list", "request": {"jsonrpc": "2.0", "id": 27, "method": "tools/call", "params": ["search_notes"]}, "expect": "error:-32602"}
+{"name": "notification with list params gets silence", "request": {"jsonrpc": "2.0", "method": "notifications/whatever", "params": [1, 2]}, "expect": "no_response"}
+{"name": "null id is an invalid request", "request": {"jsonrpc": "2.0", "id": null, "method": "ping"}, "expect": "error:-32600"}
+{"name": "float id is an invalid request", "request": {"jsonrpc": "2.0", "id": 1.5, "method": "ping"}, "expect": "error:-32600"}

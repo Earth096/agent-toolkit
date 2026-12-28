@@ -1,9 +1,26 @@
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-toolkit"
-version = "0.2.0"
-description = "Read-only MCP-style tool server over stdio JSON-RPC, with schema validation, audit logging and a conformance suite. Stdlib only."
+version = "0.3.0"
+description = "Read-only MCP tool server over stdio JSON-RPC, with schema validation, rate limiting, audit logging and a conformance suite. Stdlib only."
+readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[project.scripts]
+agent-toolkit = "mcp_server:main"
+agent-toolkit-conformance = "conformance:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["mcp_server", "conformance"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]

@@ -17,7 +17,15 @@ The point of this repo is the safety shape, not the tools themselves:
 Hand-rolled instead of using the official MCP SDK on purpose: the
 protocol stays visible. For real use, take the SDK and keep these
 rules. Synthetic data only.
+
+Protocol version is MCP 2025-06-18 throughout, including the
+structuredContent results and the outputSchema advertised per tool in
+tools/list; those arrived in that revision and are not claimed under
+any earlier one. The lifecycle is enforced: initialize first, then
+tools. Malformed requests return JSON-RPC errors, never crash the
+process.
 """
+from __future__ import annotations
 
 import argparse
 import collections
@@ -25,24 +33,31 @@ import json
 import re
 import sys
 import time
+from collections.abc import Callable, Sequence
+from typing import Any, TextIO
 
-PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "agent-toolkit", "version": "0.2.0"}
+PROTOCOL_VERSION = "2025-06-18"
+SERVER_INFO: dict[str, str] = {"name": "agent-toolkit", "version": "0.3.0"}
 
 MAX_LINE_BYTES = 256 * 1024
 MAX_AUDIT_ENTRIES = 1000
 
 # JSON-RPC error codes used here. -32700 parse error, -32600 invalid
-# request, -32601 method not found, -32602 invalid params.
+# request, -32601 method not found, -32602 invalid params, -32603
+# internal error (the guard that keeps one bad request from killing
+# the stdio process).
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+JsonObject = dict[str, Any]
 
 
 # ---------------------------------------------------------------- notes
 
-NOTES = [
+NOTES: list[JsonObject] = [
     {"id": "n1", "title": "Eval gates", "tags": ["evals"],
      "body": "Ground truth sets gate model changes. A prompt change that "
              "drops accuracy on the labelled set does not ship, however "
@@ -80,7 +95,7 @@ NOTES = [
 ALL_TAGS = sorted({tag for note in NOTES for tag in note["tags"]})
 
 
-def _snippet(body, query, width=90):
+def _snippet(body: str, query: str, width: int = 90) -> str:
     idx = body.lower().find(query.lower())
     if idx < 0:
         return body[:width].strip()
@@ -94,7 +109,7 @@ def _snippet(body, query, width=90):
     return text
 
 
-def search_notes(query, limit=5, tag=None):
+def search_notes(query: str, limit: int = 5, tag: str | None = None) -> JsonObject:
     """Ranked keyword search. Title hits beat tag hits beat body hits."""
     q = query.lower()
     scored = []
@@ -111,7 +126,7 @@ def search_notes(query, limit=5, tag=None):
             scored.append((score, note))
     scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
     results = [
-        {"id": note["id"], "title": note["title"], "tags": note["tags"],
+        {"id": note["id"], "title": note["title"], "tags": list(note["tags"]),
          "score": score, "snippet": _snippet(note["body"], query)}
         for score, note in scored[:limit]
     ]
@@ -122,11 +137,13 @@ class ToolError(Exception):
     """A failure the caller can recover from. Returned with isError."""
 
 
-def get_note(note_id):
+def get_note(note_id: str) -> JsonObject:
     for note in NOTES:
         if note["id"] == note_id:
-            return dict(note)
-    raise ToolError("no note with id %r" % note_id)
+            # Copy the mutable tags too: a shallow copy would let a caller
+            # mutate the shared note set through the returned list.
+            return {**note, "tags": list(note["tags"])}
+    raise ToolError(f"no note with id {note_id!r}")
 
 
 # ------------------------------------------------------------ transcript
@@ -150,7 +167,7 @@ _DECISION = re.compile(
     r"\b(decided|agreed|we(?:'ll| will) go with|going with|settled on)\b", re.I)
 
 
-def _parse_turns(text):
+def _parse_turns(text: str) -> list[JsonObject]:
     turns = []
     for raw in text.splitlines():
         line = raw.strip()
@@ -172,7 +189,7 @@ def _parse_turns(text):
     return turns
 
 
-def summarise_transcript(text):
+def summarise_transcript(text: str) -> JsonObject:
     """Extraction only: turns, talk share, action candidates, decisions,
     questions. A model summarises on top of this; regex over-collects on
     purpose, because missing an action is worse than reviewing an extra
@@ -208,7 +225,7 @@ def summarise_transcript(text):
                 "owner": owner,
                 "task": task.strip().rstrip("."),
                 "due": due.group(1) if due else None,
-                "source": "%s: %s" % (turn["speaker"], turn["text"]),
+                "source": f"{turn['speaker']}: {turn['text']}",
             })
             break
         if _DECISION.search(turn["text"]):
@@ -229,7 +246,7 @@ def summarise_transcript(text):
 
 # ------------------------------------------------------------- tool specs
 
-TOOLS = {
+TOOLS: dict[str, JsonObject] = {
     "search_notes": {
         "description": "Keyword search over a small synthetic note set. "
                        "Ranked: title hits first, then tags, then body.",
@@ -241,6 +258,27 @@ TOOLS = {
                 "tag": {"type": "string", "enum": ALL_TAGS},
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "total": {"type": "integer"},
+                "results": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "score": {"type": "integer"},
+                        "snippet": {"type": "string"},
+                    },
+                    "required": ["id", "title", "tags", "score", "snippet"],
+                    "additionalProperties": False,
+                }},
+            },
+            "required": ["query", "total", "results"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False,
@@ -256,6 +294,17 @@ TOOLS = {
                             "maxLength": 16},
             },
             "required": ["note_id"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "title": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "body": {"type": "string"},
+            },
+            "required": ["id", "title", "tags", "body"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False,
@@ -275,6 +324,19 @@ TOOLS = {
             "required": ["text"],
             "additionalProperties": False,
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "turns": {"type": "integer"},
+                "speakers": {"type": "object"},
+                "action_candidates": {"type": "array", "items": {"type": "object"}},
+                "decisions": {"type": "array", "items": {"type": "object"}},
+                "questions": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["turns", "speakers", "action_candidates",
+                         "decisions", "questions"],
+            "additionalProperties": False,
+        },
         "annotations": {"readOnlyHint": True, "destructiveHint": False,
                         "idempotentHint": True, "openWorldHint": False},
         "fn": summarise_transcript,
@@ -284,53 +346,83 @@ TOOLS = {
 
 # ------------------------------------------------------- schema checking
 
-def validate(schema, value, path="arguments"):
-    """Validate the small JSON Schema subset the tool specs use.
+def validate(schema: JsonObject, value: Any, path: str = "arguments") -> list[str]:
+    """Validate the JSON Schema subset the tool specs use.
 
-    Returns a list of problems, empty when valid. Keeping this generic
-    means the advertised schema and the enforced schema cannot drift.
+    Supported: object, string, integer, number, boolean, array and null
+    types; required, additionalProperties (false or a subschema),
+    properties, items, minLength/maxLength, minimum/maximum, enum and
+    pattern. Pattern follows JSON Schema semantics: an unanchored
+    search, not a full match, so schemas anchor themselves with ^...$
+    when they mean it. Not supported: $ref, allOf/anyOf/oneOf, format
+    and the rest of the spec; the advertised schemas stay inside the
+    subset so the enforced contract cannot drift from the advertised
+    one. Returns a list of problems, empty when valid.
     """
-    problems = []
+    problems: list[str] = []
     kind = schema.get("type")
     if kind == "object":
         if not isinstance(value, dict):
-            return ["%s must be an object" % path]
+            return [f"{path} must be an object"]
         props = schema.get("properties", {})
         for required in schema.get("required", []):
             if required not in value:
-                problems.append("%s.%s is required" % (path, required))
-        if schema.get("additionalProperties") is False:
-            for key in value:
-                if key not in props:
-                    problems.append("%s.%s is not a known argument"
-                                    % (path, key))
-        for key, subschema in props.items():
-            if key in value:
-                problems += validate(subschema, value[key],
-                                     "%s.%s" % (path, key))
+                problems.append(f"{path}.{required} is required")
+        additional = schema.get("additionalProperties", True)
+        for key, item in value.items():
+            if key in props:
+                problems += validate(props[key], item, f"{path}.{key}")
+            elif additional is False:
+                problems.append(f"{path}.{key} is not a known argument")
+            elif isinstance(additional, dict):
+                problems += validate(additional, item, f"{path}.{key}")
+    elif kind == "array":
+        if not isinstance(value, list):
+            problems.append(f"{path} must be an array")
+        elif isinstance(schema.get("items"), dict):
+            for index, item in enumerate(value):
+                problems += validate(schema["items"], item, f"{path}[{index}]")
     elif kind == "string":
         if not isinstance(value, str):
-            problems.append("%s must be a string" % path)
+            problems.append(f"{path} must be a string")
         else:
             if len(value) < schema.get("minLength", 0):
-                problems.append("%s is too short" % path)
+                problems.append(f"{path} is too short")
             if len(value) > schema.get("maxLength", 1 << 30):
-                problems.append("%s is too long" % path)
-            if "pattern" in schema and not re.match(schema["pattern"], value):
-                problems.append("%s does not match %s"
-                                % (path, schema["pattern"]))
+                problems.append(f"{path} is too long")
+            if "pattern" in schema and not re.search(schema["pattern"], value):
+                problems.append(f"{path} does not match {schema['pattern']}")
     elif kind == "integer":
         # bool is a subclass of int in Python, and True is not a limit.
         if not isinstance(value, int) or isinstance(value, bool):
-            problems.append("%s must be an integer" % path)
+            problems.append(f"{path} must be an integer")
         else:
-            if value < schema.get("minimum", -(1 << 30)):
-                problems.append("%s is below the minimum" % path)
-            if value > schema.get("maximum", 1 << 30):
-                problems.append("%s is above the maximum" % path)
+            problems += _bounds(schema, value, path)
+    elif kind == "number":
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            problems.append(f"{path} must be a number")
+        else:
+            problems += _bounds(schema, value, path)
+    elif kind == "boolean":
+        if not isinstance(value, bool):
+            problems.append(f"{path} must be a boolean")
+    elif kind == "null":
+        if value is not None:
+            problems.append(f"{path} must be null")
     if "enum" in schema and value not in schema["enum"]:
-        problems.append("%s must be one of %s"
-                        % (path, ", ".join(schema["enum"])))
+        # repr, not join: enum members are not always strings, and the
+        # error path must not crash on the values it is reporting.
+        allowed = ", ".join(repr(member) for member in schema["enum"])
+        problems.append(f"{path} must be one of {allowed}")
+    return problems
+
+
+def _bounds(schema: JsonObject, value: float, path: str) -> list[str]:
+    problems = []
+    if value < schema.get("minimum", -(1 << 30)):
+        problems.append(f"{path} is below the minimum")
+    if value > schema.get("maximum", 1 << 30):
+        problems.append(f"{path} is above the maximum")
     return problems
 
 
@@ -340,14 +432,15 @@ class RateLimiter:
     """Simple token bucket. One client, one bucket: this server is a
     local stdio process, so per-client buckets would be theatre."""
 
-    def __init__(self, per_minute=120, clock=time.monotonic):
+    def __init__(self, per_minute: int = 120,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.capacity = per_minute
         self.tokens = float(per_minute)
         self.refill_per_second = per_minute / 60.0
         self.clock = clock
         self.last = clock()
 
-    def allow(self):
+    def allow(self) -> bool:
         now = self.clock()
         self.tokens = min(self.capacity,
                           self.tokens + (now - self.last)
@@ -360,27 +453,45 @@ class RateLimiter:
 
 
 class Server:
-    def __init__(self, rate_per_minute=120, audit_sink=None, clock=None):
-        self.limiter = RateLimiter(rate_per_minute,
-                                   clock or time.monotonic)
-        self.audit = collections.deque(maxlen=MAX_AUDIT_ENTRIES)
+    """Lifecycle: new -> initialize -> notifications/initialized -> tools.
+
+    tools/list and tools/call before initialize are refused, a second
+    initialize is refused, and notifications never get a response,
+    however malformed their params. Every entry point is guarded: a
+    malformed request returns a JSON-RPC error, it does not kill the
+    process serving the next one.
+    """
+
+    def __init__(self, rate_per_minute: int = 120,
+                 audit_sink: TextIO | None = None,
+                 clock: Callable[[], float] | None = None) -> None:
+        self.limiter = RateLimiter(rate_per_minute, clock or time.monotonic)
+        self.audit: collections.deque[JsonObject] = collections.deque(
+            maxlen=MAX_AUDIT_ENTRIES)
         self.audit_sink = audit_sink
-        self.initialised = False
+        self._initialize_done = False
+        self._ready = False
+
+    @property
+    def initialised(self) -> bool:
+        return self._initialize_done
 
     # -- plumbing ------------------------------------------------------
-    def _result(self, req_id, result):
+    def _result(self, req_id: Any, result: JsonObject) -> JsonObject:
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
-    def _error(self, req_id, code, message, data=None):
-        error = {"code": code, "message": message}
+    def _error(self, req_id: Any, code: int, message: str,
+               data: Any = None) -> JsonObject:
+        error: JsonObject = {"code": code, "message": message}
         if data is not None:
             error["data"] = data
         return {"jsonrpc": "2.0", "id": req_id, "error": error}
 
-    def _audit(self, tool, ok, started, arg_keys, error=None):
-        entry = {"tool": tool, "ok": ok,
-                 "ms": round((time.monotonic() - started) * 1000, 2),
-                 "arg_keys": sorted(arg_keys)}
+    def _audit(self, tool: str, ok: bool, started: float,
+               arg_keys: Sequence[str], error: str | None = None) -> None:
+        entry: JsonObject = {"tool": tool, "ok": ok,
+                             "ms": round((time.monotonic() - started) * 1000, 2),
+                             "arg_keys": sorted(arg_keys)}
         if error:
             entry["error"] = error
         self.audit.append(entry)
@@ -389,7 +500,7 @@ class Server:
             self.audit_sink.flush()
 
     # -- entry points --------------------------------------------------
-    def handle_line(self, line):
+    def handle_line(self, line: str) -> JsonObject | None:
         """One raw stdin line in, one response dict or None out."""
         if len(line.encode("utf-8", "replace")) > MAX_LINE_BYTES:
             return self._error(None, INVALID_REQUEST, "request too large")
@@ -399,91 +510,151 @@ class Server:
             return self._error(None, PARSE_ERROR, "parse error")
         return self.handle(request)
 
-    def handle(self, request):
+    def handle(self, request: Any) -> JsonObject | None:
+        # The guard is the point: no shape of input, however malformed,
+        # propagates an exception out of here and kills the server.
+        try:
+            return self._handle(request)
+        except Exception:  # noqa: BLE001 - deliberate last-resort guard
+            req_id = request.get("id") if isinstance(request, dict) else None
+            if not _valid_id(req_id):
+                req_id = None
+            if isinstance(request, dict) and "id" not in request:
+                return None  # notifications stay silent even here
+            return self._error(req_id, INTERNAL_ERROR, "internal error")
+
+    def _handle(self, request: Any) -> JsonObject | None:
         if isinstance(request, list):
             return self._error(None, INVALID_REQUEST,
                                "batch requests are not supported")
         if not isinstance(request, dict):
             return self._error(None, INVALID_REQUEST,
                                "request must be an object")
-        req_id = request.get("id")
         is_notification = "id" not in request
+        # Notifications never get a response, known or not, whatever
+        # their params look like. Only the initialized notification
+        # after a completed initialize changes state.
+        if is_notification:
+            if (request.get("method") == "notifications/initialized"
+                    and self._initialize_done):
+                self._ready = True
+            return None
+        req_id = request.get("id")
+        if not _valid_id(req_id):
+            # An id we cannot echo faithfully is an invalid request;
+            # JSON-RPC ids are strings or numbers, and null, floats and
+            # booleans are none of those in MCP.
+            return self._error(None, INVALID_REQUEST,
+                               "id must be a string or an integer")
         if request.get("jsonrpc") != "2.0" or \
                 not isinstance(request.get("method"), str):
-            if is_notification:
-                return None
             return self._error(req_id, INVALID_REQUEST,
                                "expected jsonrpc 2.0 and a method")
         method = request["method"]
-        params = request.get("params") or {}
+        params = request.get("params", {})
         if not isinstance(params, dict):
             return self._error(req_id, INVALID_PARAMS,
                                "params must be an object")
 
-        if is_notification:
-            # Notifications never get a response, known or not.
-            if method == "notifications/initialized":
-                self.initialised = True
-            return None
-
         if method == "initialize":
-            return self._result(req_id, {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": SERVER_INFO,
-                "instructions": "Read-only tools over synthetic data. "
-                                "Search first, fetch by id, and treat "
-                                "transcript actions as candidates to "
-                                "review, not facts.",
-            })
+            return self._initialize(req_id, params)
         if method == "ping":
             return self._result(req_id, {})
-        if method == "tools/list":
-            tools = [{"name": name,
-                      "description": spec["description"],
-                      "inputSchema": spec["inputSchema"],
-                      "annotations": spec["annotations"]}
-                     for name, spec in sorted(TOOLS.items())]
-            return self._result(req_id, {"tools": tools})
-        if method == "tools/call":
+        if method in ("tools/list", "tools/call"):
+            if not self._initialize_done:
+                return self._error(
+                    req_id, INVALID_REQUEST,
+                    "server not initialized: send initialize first")
+            if method == "tools/list":
+                tools = [{"name": name,
+                          "description": spec["description"],
+                          "inputSchema": spec["inputSchema"],
+                          "outputSchema": spec["outputSchema"],
+                          "annotations": spec["annotations"]}
+                         for name, spec in sorted(TOOLS.items())]
+                return self._result(req_id, {"tools": tools})
             return self._call_tool(req_id, params)
         return self._error(req_id, METHOD_NOT_FOUND,
-                           "unknown method %r" % method)
+                           f"unknown method {method!r}")
 
-    def _call_tool(self, req_id, params):
+    def _initialize(self, req_id: Any, params: JsonObject) -> JsonObject:
+        if self._initialize_done:
+            return self._error(req_id, INVALID_REQUEST,
+                               "already initialized")
+        problems = []
+        if not isinstance(params.get("protocolVersion"), str):
+            problems.append("params.protocolVersion must be a string")
+        if "capabilities" in params and not isinstance(params["capabilities"], dict):
+            problems.append("params.capabilities must be an object")
+        client_info = params.get("clientInfo")
+        if client_info is not None:
+            if not isinstance(client_info, dict):
+                problems.append("params.clientInfo must be an object")
+            else:
+                for field_name in ("name", "version"):
+                    if not isinstance(client_info.get(field_name), str):
+                        problems.append(
+                            f"params.clientInfo.{field_name} must be a string")
+        if problems:
+            return self._error(req_id, INVALID_PARAMS,
+                               "invalid initialize params", data=problems)
+        # Version negotiation: answer with the version this server
+        # speaks. A client that cannot speak it disconnects, per spec.
+        self._initialize_done = True
+        return self._result(req_id, {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": SERVER_INFO,
+            "instructions": "Read-only tools over synthetic data. "
+                            "Search first, fetch by id, and treat "
+                            "transcript actions as candidates to "
+                            "review, not facts.",
+        })
+
+    def _call_tool(self, req_id: Any, params: JsonObject) -> JsonObject:
         started = time.monotonic()
         name = params.get("name")
-        arguments = params.get("arguments") or {}
-        if name not in TOOLS:
-            self._audit(str(name), False, started, [], "unknown tool")
+        arguments = params.get("arguments", {})
+        # Type-check before anything touches .keys() or a dict lookup:
+        # a list name or string arguments used to crash the process.
+        if not isinstance(name, str):
             return self._error(req_id, INVALID_PARAMS,
-                               "unknown tool %r" % (name,),
+                               "params.name must be a string")
+        if not isinstance(arguments, dict):
+            return self._error(req_id, INVALID_PARAMS,
+                               "params.arguments must be an object")
+        if name not in TOOLS:
+            self._audit(name, False, started, [], "unknown tool")
+            return self._error(req_id, INVALID_PARAMS,
+                               f"unknown tool {name!r}",
                                data={"tools": sorted(TOOLS)})
+        # Validate before rate limiting, so malformed calls cannot burn
+        # the bucket and block the valid calls behind them.
+        problems = validate(TOOLS[name]["inputSchema"], arguments)
+        if problems:
+            self._audit(name, False, started, list(arguments.keys()),
+                        "invalid arguments")
+            return self._error(req_id, INVALID_PARAMS,
+                               "invalid arguments", data=problems)
         if not self.limiter.allow():
-            self._audit(name, False, started, arguments.keys(),
+            self._audit(name, False, started, list(arguments.keys()),
                         "rate limited")
             return self._result(req_id, {
                 "content": [{"type": "text",
                              "text": "rate limit reached, slow down"}],
                 "isError": True,
             })
-        problems = validate(TOOLS[name]["inputSchema"], arguments)
-        if problems:
-            self._audit(name, False, started, arguments.keys(),
-                        "invalid arguments")
-            return self._error(req_id, INVALID_PARAMS,
-                               "invalid arguments", data=problems)
         try:
             output = TOOLS[name]["fn"](**arguments)
         except ToolError as exc:
             # Audit the category, not the message: messages can quote
             # argument values back, and values stay out of the log.
-            self._audit(name, False, started, arguments.keys(), "tool error")
+            self._audit(name, False, started, list(arguments.keys()), "tool error")
             return self._result(req_id, {
                 "content": [{"type": "text", "text": str(exc)}],
                 "isError": True,
             })
-        self._audit(name, True, started, arguments.keys())
+        self._audit(name, True, started, list(arguments.keys()))
         return self._result(req_id, {
             "content": [{"type": "text",
                          "text": json.dumps(output, indent=2)}],
@@ -492,8 +663,14 @@ class Server:
         })
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def _valid_id(req_id: Any) -> bool:
+    return isinstance(req_id, str) or (
+        isinstance(req_id, int) and not isinstance(req_id, bool))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--audit-log", metavar="PATH",
                         help="append one JSON line per tool call "
                              "(argument keys only, never values)")
@@ -502,14 +679,23 @@ def main(argv=None):
     sink = open(args.audit_log, "a", encoding="utf-8") \
         if args.audit_log else None
     server = Server(rate_per_minute=args.rate_per_minute, audit_sink=sink)
-    for line in sys.stdin:
-        if not line.strip():
-            continue
-        response = server.handle_line(line)
-        if response is not None:
-            print(json.dumps(response), flush=True)
-    if sink:
-        sink.close()
+    try:
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            # One bad line must not end the session: handle_line already
+            # guards, and this loop guards the guard.
+            try:
+                response = server.handle_line(line)
+            except Exception:  # noqa: BLE001 - keep serving
+                response = {"jsonrpc": "2.0", "id": None,
+                            "error": {"code": INTERNAL_ERROR,
+                                      "message": "internal error"}}
+            if response is not None:
+                print(json.dumps(response), flush=True)
+    finally:
+        if sink:
+            sink.close()
     return 0
 
 

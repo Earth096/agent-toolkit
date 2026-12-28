@@ -13,10 +13,27 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from mcp_server import (  # noqa: E402
-    Server, get_note, search_notes, summarise_transcript, validate,
-)
 import conformance  # noqa: E402
+from mcp_server import (  # noqa: E402
+    PROTOCOL_VERSION,
+    Server,
+    get_note,
+    search_notes,
+    summarise_transcript,
+    validate,
+)
+
+
+def ready(server=None):
+    """A server that has completed the initialize lifecycle."""
+    server = server or Server()
+    server.handle({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+                   "clientInfo": {"name": "tests", "version": "0"}},
+    })
+    server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    return server
 
 
 def call(server, name, arguments, req_id=1):
@@ -28,11 +45,15 @@ def call(server, name, arguments, req_id=1):
 
 class ProtocolTests(unittest.TestCase):
     def setUp(self):
-        self.server = Server()
+        self.server = ready()
 
     def test_initialize_advertises_tools_only(self):
-        r = self.server.handle({"jsonrpc": "2.0", "id": 1,
-                                "method": "initialize", "params": {}})
+        r = Server().handle({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION,
+                       "capabilities": {},
+                       "clientInfo": {"name": "tests", "version": "0"}}})
+        self.assertEqual(r["result"]["protocolVersion"], "2025-06-18")
         self.assertEqual(r["result"]["serverInfo"]["name"], "agent-toolkit")
         self.assertIn("tools", r["result"]["capabilities"])
         self.assertNotIn("resources", r["result"]["capabilities"])
@@ -47,6 +68,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(tool["annotations"]["readOnlyHint"])
             self.assertFalse(tool["annotations"]["destructiveHint"])
             self.assertEqual(tool["inputSchema"]["type"], "object")
+            self.assertEqual(tool["outputSchema"]["type"], "object")
 
     def test_no_write_shaped_tool_exists(self):
         r = self.server.handle({"jsonrpc": "2.0", "id": 1,
@@ -56,11 +78,17 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(any(banned in n for n in names), names)
 
     def test_notification_gets_no_response(self):
-        self.assertIsNone(self.server.handle(
+        server = Server()
+        # Before initialize the notification is still silence, but it
+        # does not initialise anything.
+        self.assertIsNone(server.handle(
             {"jsonrpc": "2.0", "method": "notifications/initialized"}))
-        self.assertTrue(self.server.initialised)
-        self.assertIsNone(self.server.handle(
-            {"jsonrpc": "2.0", "method": "notifications/unknown"}))
+        self.assertFalse(server.initialised)
+        ready(server)
+        self.assertTrue(server.initialised)
+        self.assertIsNone(server.handle(
+            {"jsonrpc": "2.0", "method": "notifications/unknown",
+             "params": [1, 2]}))
 
     def test_ping(self):
         r = self.server.handle({"jsonrpc": "2.0", "id": "a",
@@ -93,7 +121,7 @@ class ProtocolTests(unittest.TestCase):
 
 class ValidationTests(unittest.TestCase):
     def setUp(self):
-        self.server = Server()
+        self.server = ready()
 
     def assert_invalid(self, name, arguments):
         r = call(self.server, name, arguments)
@@ -156,13 +184,13 @@ class ToolTests(unittest.TestCase):
 
     def test_get_note_round_trip_and_missing(self):
         self.assertEqual(get_note("n1")["title"], "Eval gates")
-        server = Server()
+        server = ready()
         r = call(server, "get_note", {"note_id": "n99"})
         self.assertTrue(r["result"]["isError"])
         self.assertIn("n99", r["result"]["content"][0]["text"])
 
     def test_result_has_text_and_structured_content(self):
-        r = call(Server(), "search_notes", {"query": "eval"})
+        r = call(ready(), "search_notes", {"query": "eval"})
         self.assertFalse(r["result"]["isError"])
         self.assertEqual(json.loads(r["result"]["content"][0]["text"]),
                          r["result"]["structuredContent"])
@@ -205,7 +233,7 @@ class TranscriptTests(unittest.TestCase):
 
 class SafetyTests(unittest.TestCase):
     def test_rate_limit_returns_tool_error_not_crash(self):
-        server = Server(rate_per_minute=2)
+        server = ready(Server(rate_per_minute=2))
         self.assertFalse(call(server, "search_notes", {"query": "eval"})
                          ["result"]["isError"])
         self.assertFalse(call(server, "search_notes", {"query": "eval"})
@@ -216,7 +244,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_rate_limit_refills(self):
         now = [1000.0]
-        server = Server(rate_per_minute=60, clock=lambda: now[0])
+        server = ready(Server(rate_per_minute=60, clock=lambda: now[0]))
         for _ in range(60):
             call(server, "ping_tool", {})  # unknown, does not consume
         for _ in range(60):
@@ -229,7 +257,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_audit_logs_keys_never_values(self):
         sink = io.StringIO()
-        server = Server(audit_sink=sink)
+        server = ready(Server(audit_sink=sink))
         call(server, "search_notes", {"query": "sensitive words here"})
         call(server, "get_note", {"note_id": "n99"})
         logged = sink.getvalue()
@@ -250,8 +278,114 @@ class ConformanceTests(unittest.TestCase):
         self.assertGreaterEqual(len(cases), 20)
         for case in cases:
             ok, response = conformance.check(case)
-            self.assertTrue(ok, "%s: %s" % (case["name"], response))
+            self.assertTrue(ok, f"{case['name']}: {response}")
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MalformedRequestTests(unittest.TestCase):
+    """P0 regressions: one malformed request must not kill the server."""
+
+    def setUp(self):
+        self.server = ready()
+
+    def test_malformed_name_arguments_params_return_32602(self):
+        bad_params = [
+            {"name": ["search_notes"], "arguments": {}},
+            {"name": 42, "arguments": {}},
+            {"name": "search_notes", "arguments": "eval"},
+            {"name": "search_notes", "arguments": ["eval"]},
+            {"name": "search_notes", "arguments": None},
+            ["search_notes"],
+            "search_notes",
+            None,
+        ]
+        for params in bad_params:
+            r = self.server.handle({"jsonrpc": "2.0", "id": 1,
+                                    "method": "tools/call",
+                                    "params": params})
+            self.assertEqual(r["error"]["code"], -32602, params)
+        # And the server still serves the next valid request.
+        r = call(self.server, "search_notes", {"query": "eval"})
+        self.assertFalse(r["result"]["isError"])
+
+    def test_malformed_lines_do_not_kill_the_session(self):
+        lines = [
+            '{"jsonrpc": "2.0", "id": 1, "method": "tools/call",'
+            ' "params": {"name": ["x"], "arguments": "y"}}',
+            "not json",
+            '{"jsonrpc": "2.0", "id": 2, "method": "ping"}',
+        ]
+        responses = [self.server.handle_line(line) for line in lines]
+        self.assertEqual(responses[0]["error"]["code"], -32602)
+        self.assertEqual(responses[1]["error"]["code"], -32700)
+        self.assertEqual(responses[2]["result"], {})
+
+    def test_invalid_ids_are_invalid_requests(self):
+        for bad_id in (None, 1.5, True, ["x"], {"x": 1}):
+            r = self.server.handle({"jsonrpc": "2.0", "id": bad_id,
+                                    "method": "ping"})
+            self.assertEqual(r["error"]["code"], -32600, bad_id)
+            self.assertIsNone(r["id"])
+
+    def test_lifecycle_is_enforced(self):
+        server = Server()
+        r = call(server, "search_notes", {"query": "eval"})
+        self.assertEqual(r["error"]["code"], -32600)
+        r = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(r["error"]["code"], -32600)
+        # Garbage initialize params are refused and do not initialise.
+        r = server.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                           "params": {"protocolVersion": 42}})
+        self.assertEqual(r["error"]["code"], -32602)
+        self.assertFalse(server.initialised)
+        ready(server)
+        # A second initialize is refused.
+        r = server.handle({
+            "jsonrpc": "2.0", "id": 3, "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION,
+                       "capabilities": {},
+                       "clientInfo": {"name": "tests", "version": "0"}}})
+        self.assertEqual(r["error"]["code"], -32600)
+
+    def test_rate_limit_counts_only_valid_calls(self):
+        server = ready(Server(rate_per_minute=1))
+        for _ in range(5):
+            r = call(server, "search_notes", {"query": 42})
+            self.assertEqual(r["error"]["code"], -32602)
+        r = call(server, "search_notes", {"query": "eval"})
+        self.assertFalse(r["result"]["isError"])
+
+    def test_validator_pattern_is_unanchored_search(self):
+        schema = {"type": "string", "pattern": "n[0-9]+"}
+        self.assertEqual(validate(schema, "xx n42 yy"), [])
+        anchored = {"type": "string", "pattern": r"^n[0-9]+$"}
+        self.assertEqual(len(validate(anchored, "xx n42 yy")), 1)
+
+    def test_validator_enum_with_non_string_members(self):
+        schema = {"type": "integer", "enum": [1, 2, 3]}
+        self.assertEqual(validate(schema, 2), [])
+        problems = validate(schema, 9)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("1", problems[0])
+
+    def test_validator_array_number_boolean(self):
+        schema = {"type": "object",
+                  "properties": {
+                      "tags": {"type": "array",
+                               "items": {"type": "string"}},
+                      "score": {"type": "number", "minimum": 0},
+                      "flag": {"type": "boolean"}},
+                  "additionalProperties": False}
+        self.assertEqual(validate(schema, {"tags": ["a"], "score": 1.5,
+                                           "flag": True}), [])
+        self.assertTrue(validate(schema, {"tags": [1]}))
+        self.assertTrue(validate(schema, {"score": True}))
+        self.assertTrue(validate(schema, {"flag": "yes"}))
+
+    def test_get_note_returns_a_copy(self):
+        note = get_note("n1")
+        note["tags"].append("mutated")
+        self.assertNotIn("mutated", get_note("n1")["tags"])
