@@ -5,12 +5,13 @@ Read-only MCP tool server over stdio JSON-RPC, with schema validation, rate limi
 ## Design
 
 - Read-only tools, `readOnlyHint: true` on every entry in `tools/list`
-- Advertised JSON Schema enforced before execution: required fields, types, bounds, enums, patterns, unknown arguments rejected. The validator covers a documented subset (object, string, integer, number, boolean, array, null, enum, pattern as unanchored search); no `$ref`, `allOf` or `format`
+- Advertised JSON Schema enforced before execution: required fields, types (including string-or-null), bounds including exclusive bounds, enums, const, patterns, item and property counts, unknown arguments rejected, NaN and Infinity refused. The validator covers a documented subset; no `$ref`, `allOf` or `format`
+- Advertised `outputSchema` enforced on the way out too: a tool that breaks its own schema returns an internal error and the malformed output is withheld, rather than handing the client a result it cannot trust
 - Lifecycle enforced: `initialize` first, then tools; a second `initialize` is refused; notifications never get a response
 - Malformed requests (wrong types for `name`, `arguments`, `params` or `id`) return JSON-RPC errors and never kill the process; the main loop is guarded per line
 - Protocol errors separated from tool errors
-- Rate limiting counts validated calls only, so malformed calls cannot exhaust the bucket
-- Audit log records tool, outcome, duration and argument keys, never values
+- Rate limiting counts validated calls only, so malformed calls cannot exhaust the bucket; a nonsensical rate fails at startup instead of refusing every call forever
+- Audit log records tool, outcome, duration and argument keys, never values; a failing audit file is counted and dropped, it does not fail the call it was logging
 - Bounded inputs, token-bucket rate limiting
 
 ## Tools
@@ -30,7 +31,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 python3 src/conformance.py
 ```
 
-Self-authored conformance cases: 33/33. Unit tests: 36/36. The conformance cases are written by hand against the spec lifecycle and error codes; they are not external certification.
+Self-authored conformance cases: 35/35. Unit tests: 47/47. The conformance cases are written by hand against the spec lifecycle and error codes; they are not external certification.
 
 ## Limitations
 

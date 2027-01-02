@@ -389,3 +389,113 @@ class MalformedRequestTests(unittest.TestCase):
         note = get_note("n1")
         note["tags"].append("mutated")
         self.assertNotIn("mutated", get_note("n1")["tags"])
+
+
+class OutputContractTests(unittest.TestCase):
+    """The advertised outputSchema is enforced, not just listed."""
+
+    def call(self, server, name, arguments):
+        return server.handle({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+
+    def test_every_tool_output_matches_its_schema(self):
+        server = ready()
+        for name, arguments in [
+                ("search_notes", {"query": "eval"}),
+                ("search_notes", {"query": "nothing matches this"}),
+                ("get_note", {"note_id": "n3"}),
+                ("summarise_transcript",
+                 {"text": "Sam: I will send it by Friday.\n"
+                          "Jo: Agreed, going with that. Ready?"})]:
+            response = self.call(server, name, arguments)
+            self.assertIn("result", response, name)
+            self.assertFalse(response["result"]["isError"], name)
+
+    def test_broken_tool_output_is_internal_error_not_a_result(self):
+        import mcp_server
+        original = mcp_server.TOOLS["get_note"]["fn"]
+        mcp_server.TOOLS["get_note"]["fn"] = lambda note_id: {
+            "id": note_id, "title": "x", "tags": "not-a-list",
+            "body": "y", "extra": True}
+        try:
+            server = ready()
+            response = self.call(server, "get_note", {"note_id": "n1"})
+        finally:
+            mcp_server.TOOLS["get_note"]["fn"] = original
+        self.assertEqual(response["error"]["code"], -32603)
+        self.assertNotIn("result", response)
+        # The audit names the category, never the offending values.
+        entry = server.audit[-1]
+        self.assertEqual(entry["error"], "output schema violation")
+        self.assertNotIn("not-a-list", json.dumps(entry))
+
+    def test_transcript_share_out_of_range_would_be_caught(self):
+        from mcp_server import TOOLS
+        schema = TOOLS["summarise_transcript"]["outputSchema"]
+        bad = {"turns": 1,
+               "speakers": {"Sam": {"turns": 1, "words": 3, "share": 1.4}},
+               "action_candidates": [], "decisions": [], "questions": []}
+        self.assertTrue(validate(schema, bad, path="result"))
+
+
+class ValidatorExtensionTests(unittest.TestCase):
+    def test_type_list_string_or_null(self):
+        schema = {"type": ["string", "null"]}
+        self.assertEqual(validate(schema, "x"), [])
+        self.assertEqual(validate(schema, None), [])
+        self.assertTrue(validate(schema, 3))
+
+    def test_nan_and_infinity_are_not_numbers_here(self):
+        schema = {"type": "number", "minimum": 0, "maximum": 1}
+        self.assertTrue(validate(schema, float("nan")))
+        self.assertTrue(validate(schema, float("inf")))
+
+    def test_exclusive_bounds(self):
+        schema = {"type": "number", "exclusiveMinimum": 0,
+                  "exclusiveMaximum": 1}
+        self.assertTrue(validate(schema, 0))
+        self.assertTrue(validate(schema, 1))
+        self.assertEqual(validate(schema, 0.5), [])
+
+    def test_item_and_property_counts(self):
+        self.assertTrue(validate({"type": "array", "maxItems": 2},
+                                 [1, 2, 3]))
+        self.assertTrue(validate({"type": "array", "minItems": 1}, []))
+        self.assertTrue(validate({"type": "object", "minProperties": 1},
+                                 {}))
+        self.assertEqual(validate({"type": "array", "maxItems": 2},
+                                  [1, 2]), [])
+
+    def test_const(self):
+        self.assertEqual(validate({"const": "v1"}, "v1"), [])
+        self.assertTrue(validate({"const": "v1"}, "v2"))
+
+
+class ConfigAndAuditFailureTests(unittest.TestCase):
+    def test_rate_limiter_rejects_nonsense_at_startup(self):
+        from mcp_server import RateLimiter
+        for bad in (0, -5, True, 1.5, "60"):
+            with self.assertRaises(ValueError):
+                RateLimiter(bad)
+
+    def test_cli_rejects_zero_rate(self):
+        from mcp_server import main
+        with self.assertRaises(SystemExit) as caught:
+            main(["--rate-per-minute", "0"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_failing_audit_sink_does_not_fail_the_call(self):
+        class BrokenSink(io.StringIO):
+            def write(self, text):
+                raise OSError("disk full")
+
+        server = ready(Server(audit_sink=BrokenSink()))
+        response = server.handle({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "search_notes",
+                       "arguments": {"query": "eval"}}})
+        self.assertIn("result", response)
+        self.assertFalse(response["result"]["isError"])
+        self.assertEqual(server.audit_dropped, 1)
+        self.assertEqual(len(server.audit), 1)  # kept in memory

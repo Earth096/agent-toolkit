@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-toolkit"
-version = "0.3.0"
+version = "0.4.0"
 description = "Read-only MCP tool server over stdio JSON-RPC, with schema validation, rate limiting, audit logging and a conformance suite. Stdlib only."
 readme = "README.md"
 requires-python = ">=3.10"

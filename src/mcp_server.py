@@ -5,8 +5,12 @@ The point of this repo is the safety shape, not the tools themselves:
 - Every tool is read-only. There is no delete, send or update tool, and
   adding one should be a deliberate decision, not a default.
 - Each tool declares a JSON Schema. Arguments are validated against that
-  schema before the tool runs, so the schema a client sees in tools/list
-  is the same contract the server enforces.
+  schema before the tool runs, and the result is validated against the
+  advertised outputSchema before it goes back, so the contract a client
+  sees in tools/list is the same contract the server enforces, both
+  ways. A tool that breaks its own output schema is a server bug and
+  returns an internal error, not a malformed result the client has to
+  guess at.
 - Protocol problems (bad JSON, unknown method, schema violations) come
   back as JSON-RPC errors. Tool problems (a note that does not exist)
   come back as a normal result with isError set, because the model can
@@ -30,6 +34,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import math
 import re
 import sys
 import time
@@ -37,7 +42,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, TextIO
 
 PROTOCOL_VERSION = "2025-06-18"
-SERVER_INFO: dict[str, str] = {"name": "agent-toolkit", "version": "0.3.0"}
+SERVER_INFO: dict[str, str] = {"name": "agent-toolkit", "version": "0.4.0"}
 
 MAX_LINE_BYTES = 256 * 1024
 MAX_AUDIT_ENTRIES = 1000
@@ -327,11 +332,48 @@ TOOLS: dict[str, JsonObject] = {
         "outputSchema": {
             "type": "object",
             "properties": {
-                "turns": {"type": "integer"},
-                "speakers": {"type": "object"},
-                "action_candidates": {"type": "array", "items": {"type": "object"}},
-                "decisions": {"type": "array", "items": {"type": "object"}},
-                "questions": {"type": "array", "items": {"type": "object"}},
+                "turns": {"type": "integer", "minimum": 0},
+                "speakers": {"type": "object", "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "turns": {"type": "integer", "minimum": 0},
+                        "words": {"type": "integer", "minimum": 0},
+                        "share": {"type": "number", "minimum": 0,
+                                  "maximum": 1},
+                    },
+                    "required": ["turns", "words", "share"],
+                    "additionalProperties": False,
+                }},
+                "action_candidates": {"type": "array", "maxItems": 50,
+                                      "items": {
+                    "type": "object",
+                    "properties": {
+                        "owner": {"type": ["string", "null"]},
+                        "task": {"type": "string"},
+                        "due": {"type": ["string", "null"]},
+                        "source": {"type": "string"},
+                    },
+                    "required": ["owner", "task", "due", "source"],
+                    "additionalProperties": False,
+                }},
+                "decisions": {"type": "array", "maxItems": 50, "items": {
+                    "type": "object",
+                    "properties": {
+                        "speaker": {"type": "string"},
+                        "text": {"type": "string"},
+                    },
+                    "required": ["speaker", "text"],
+                    "additionalProperties": False,
+                }},
+                "questions": {"type": "array", "maxItems": 50, "items": {
+                    "type": "object",
+                    "properties": {
+                        "speaker": {"type": "string"},
+                        "text": {"type": "string"},
+                    },
+                    "required": ["speaker", "text"],
+                    "additionalProperties": False,
+                }},
             },
             "required": ["turns", "speakers", "action_candidates",
                          "decisions", "questions"],
@@ -350,20 +392,43 @@ def validate(schema: JsonObject, value: Any, path: str = "arguments") -> list[st
     """Validate the JSON Schema subset the tool specs use.
 
     Supported: object, string, integer, number, boolean, array and null
-    types; required, additionalProperties (false or a subschema),
-    properties, items, minLength/maxLength, minimum/maximum, enum and
-    pattern. Pattern follows JSON Schema semantics: an unanchored
-    search, not a full match, so schemas anchor themselves with ^...$
-    when they mean it. Not supported: $ref, allOf/anyOf/oneOf, format
+    types, including a list of types ("string or null"); required,
+    additionalProperties (false or a subschema), properties,
+    minProperties/maxProperties, items, minItems/maxItems,
+    minLength/maxLength, minimum/maximum, exclusiveMinimum/
+    exclusiveMaximum (numeric form), enum, const and pattern. Pattern
+    follows JSON Schema semantics: an unanchored search, not a full
+    match, so schemas anchor themselves with ^...$ when they mean it.
+    Numbers must be finite: Python's json parser accepts NaN and
+    Infinity, and NaN slips past every bound comparison, so it is
+    rejected explicitly. Not supported: $ref, allOf/anyOf/oneOf, format
     and the rest of the spec; the advertised schemas stay inside the
     subset so the enforced contract cannot drift from the advertised
     one. Returns a list of problems, empty when valid.
     """
     problems: list[str] = []
+    if "const" in schema and value != schema["const"]:
+        problems.append(f"{path} must be {schema['const']!r}")
     kind = schema.get("type")
+    if isinstance(kind, list):
+        # "string or null" and friends: valid if any listed type fits.
+        # The first type's problems are reported when none do, since a
+        # union of every branch's complaints helps nobody.
+        branch = {k: v for k, v in schema.items()
+                  if k not in ("const", "enum")}
+        attempts = [validate({**branch, "type": option}, value, path)
+                    for option in kind]
+        if any(not attempt for attempt in attempts):
+            return problems
+        return problems + (attempts[0] if attempts else
+                           [f"{path} has no permitted type"])
     if kind == "object":
         if not isinstance(value, dict):
             return [f"{path} must be an object"]
+        if len(value) < schema.get("minProperties", 0):
+            problems.append(f"{path} has too few properties")
+        if len(value) > schema.get("maxProperties", 1 << 30):
+            problems.append(f"{path} has too many properties")
         props = schema.get("properties", {})
         for required in schema.get("required", []):
             if required not in value:
@@ -379,6 +444,10 @@ def validate(schema: JsonObject, value: Any, path: str = "arguments") -> list[st
     elif kind == "array":
         if not isinstance(value, list):
             problems.append(f"{path} must be an array")
+        elif len(value) < schema.get("minItems", 0):
+            problems.append(f"{path} has too few items")
+        elif len(value) > schema.get("maxItems", 1 << 30):
+            problems.append(f"{path} has too many items")
         elif isinstance(schema.get("items"), dict):
             for index, item in enumerate(value):
                 problems += validate(schema["items"], item, f"{path}[{index}]")
@@ -401,6 +470,8 @@ def validate(schema: JsonObject, value: Any, path: str = "arguments") -> list[st
     elif kind == "number":
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             problems.append(f"{path} must be a number")
+        elif not math.isfinite(value):
+            problems.append(f"{path} must be a finite number")
         else:
             problems += _bounds(schema, value, path)
     elif kind == "boolean":
@@ -423,6 +494,10 @@ def _bounds(schema: JsonObject, value: float, path: str) -> list[str]:
         problems.append(f"{path} is below the minimum")
     if value > schema.get("maximum", 1 << 30):
         problems.append(f"{path} is above the maximum")
+    if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+        problems.append(f"{path} must be above {schema['exclusiveMinimum']}")
+    if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+        problems.append(f"{path} must be below {schema['exclusiveMaximum']}")
     return problems
 
 
@@ -434,6 +509,13 @@ class RateLimiter:
 
     def __init__(self, per_minute: int = 120,
                  clock: Callable[[], float] = time.monotonic) -> None:
+        # A zero or negative bucket would refuse every call forever,
+        # and a negative refill would drain it further. That is a
+        # configuration error, so it fails at startup, loudly, instead
+        # of looking like a rate limit that never lifts.
+        if not isinstance(per_minute, int) or isinstance(per_minute, bool) \
+                or per_minute < 1:
+            raise ValueError("per_minute must be a positive integer")
         self.capacity = per_minute
         self.tokens = float(per_minute)
         self.refill_per_second = per_minute / 60.0
@@ -469,6 +551,7 @@ class Server:
         self.audit: collections.deque[JsonObject] = collections.deque(
             maxlen=MAX_AUDIT_ENTRIES)
         self.audit_sink = audit_sink
+        self.audit_dropped = 0
         self._initialize_done = False
         self._ready = False
 
@@ -496,8 +579,15 @@ class Server:
             entry["error"] = error
         self.audit.append(entry)
         if self.audit_sink:
-            self.audit_sink.write(json.dumps(entry) + "\n")
-            self.audit_sink.flush()
+            try:
+                self.audit_sink.write(json.dumps(entry) + "\n")
+                self.audit_sink.flush()
+            except (OSError, ValueError):
+                # A full disk or a closed log file must not turn a
+                # completed read-only call into a failure. The entry
+                # stays in the in-memory audit; the drop is counted
+                # so the loss is visible rather than silent.
+                self.audit_dropped += 1
 
     # -- entry points --------------------------------------------------
     def handle_line(self, line: str) -> JsonObject | None:
@@ -654,6 +744,18 @@ class Server:
                 "content": [{"type": "text", "text": str(exc)}],
                 "isError": True,
             })
+        # Enforce the advertised outputSchema before the result leaves.
+        # A violation is this server's bug, not the caller's, so it is
+        # an internal error and the malformed output is withheld. The
+        # audit records the category only, never the offending values.
+        output_problems = validate(TOOLS[name]["outputSchema"], output,
+                                   path="result")
+        if output_problems:
+            self._audit(name, False, started, list(arguments.keys()),
+                        "output schema violation")
+            return self._error(req_id, INTERNAL_ERROR,
+                               "tool returned output that does not match "
+                               "its advertised schema")
         self._audit(name, True, started, list(arguments.keys()))
         return self._result(req_id, {
             "content": [{"type": "text",
@@ -668,13 +770,22 @@ def _valid_id(req_id: Any) -> bool:
         isinstance(req_id, int) and not isinstance(req_id, bool))
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(
+            "rate per minute must be a positive integer")
+    return value
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--audit-log", metavar="PATH",
                         help="append one JSON line per tool call "
                              "(argument keys only, never values)")
-    parser.add_argument("--rate-per-minute", type=int, default=120)
+    parser.add_argument("--rate-per-minute", type=_positive_int,
+                        default=120)
     args = parser.parse_args(argv)
     sink = open(args.audit_log, "a", encoding="utf-8") \
         if args.audit_log else None

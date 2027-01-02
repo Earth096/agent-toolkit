@@ -31,3 +31,5 @@
 {"name": "notification with list params gets silence", "request": {"jsonrpc": "2.0", "method": "notifications/whatever", "params": [1, 2]}, "expect": "no_response"}
 {"name": "null id is an invalid request", "request": {"jsonrpc": "2.0", "id": null, "method": "ping"}, "expect": "error:-32600"}
 {"name": "float id is an invalid request", "request": {"jsonrpc": "2.0", "id": 1.5, "method": "ping"}, "expect": "error:-32600"}
+{"name": "float limit is not an integer", "request": {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": "eval", "limit": 2.5}}}, "expect": "error:-32602"}
+{"name": "empty query is too short", "request": {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search_notes", "arguments": {"query": ""}}}, "expect": "error:-32602"}
